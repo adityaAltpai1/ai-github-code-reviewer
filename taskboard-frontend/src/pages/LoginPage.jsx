@@ -32,7 +32,7 @@ export const LoginPage = () => {
           📋 TaskBoard
         </h1>
         <p className="text-center text-gray-600 dark:text-gray-400 mb-8">
-          Kanban Task Manager
+           Task Manager
         </p>
 
         <form onSubmit={handleSubmit}>
