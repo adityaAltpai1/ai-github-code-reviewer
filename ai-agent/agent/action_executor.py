@@ -6,9 +6,13 @@ from typing import Callable
 
 from playwright.sync_api import Page
 
+from agent.action_registry import ActionRegistry, ActionRegistryError
+from agent.browser_interactions import BrowserInteractionLayer, ExpectedChange
+
 
 STATUS_NAMES = ("To Do", "In Progress", "Done")
 PRIORITY_NAMES = ("Low", "Medium", "High")
+THEME_NAMES = ("light", "dark")
 
 
 @dataclass
@@ -28,12 +32,51 @@ class ExecutionSummary:
 class ActionExecutor:
     """Perform planner actions on an already-open and logged-in TaskBoard page."""
 
-    def __init__(self, page: Page, confirm: Callable[[str], str] = input):
+    def __init__(
+        self,
+        page: Page,
+        confirm: Callable[[str], str] = input,
+        interaction_layer: BrowserInteractionLayer | None = None,
+        registry: ActionRegistry | None = None,
+    ):
         self.page = page
         self.confirm = confirm
+        self.interaction_layer = interaction_layer
+        self.registry = registry or ActionRegistry()
 
     def execute(self, plan: dict) -> ExecutionSummary:
-        """Run one validated plan and return successes, failures, and matches."""
+        """Validate and run a single action or ordered action sequence."""
+        is_plan_object = isinstance(plan, dict)
+        action = (
+            plan.get("action", "multi_step" if isinstance(plan.get("steps"), list) else "unknown")
+            if is_plan_object
+            else "unknown"
+        )
+        summary = ExecutionSummary(action=action)
+        try:
+            steps = self.registry.validate_plan(plan)
+        except ActionRegistryError as error:
+            summary.failed_actions.append(str(error))
+            return summary
+
+        if "steps" not in plan:
+            return self._execute_single_step(steps[0])
+
+        summary.action = "multi_step"
+        for index, step in enumerate(steps, start=1):
+            step_result = self._execute_single_step(step)
+            summary.successful_actions.extend(step_result.successful_actions)
+            if step_result.matches:
+                summary.matches = step_result.matches
+            if not step_result.succeeded:
+                summary.failed_actions.extend(
+                    f"Step {index} ({step['action']}) failed: {message}"
+                    for message in step_result.failed_actions
+                )
+                break
+        return summary
+
+    def _execute_single_step(self, plan: dict) -> ExecutionSummary:
         action = plan.get("action", "unknown")
         summary = ExecutionSummary(action=action)
         handlers = {
@@ -41,6 +84,16 @@ class ActionExecutor:
             "search_tasks": self._search_tasks,
             "update_task_status": self._update_task_status,
             "delete_task": self._delete_tasks,
+            "change_theme": self._change_theme,
+            "filter_tasks": self._filter_tasks,
+            "logout": self._logout,
+            "click_button": self._click_button,
+            "click_link": self._click_link,
+            "fill_input": self._fill_input,
+            "select_option": self._select_option,
+            "navigate": self._navigate,
+            "browser_back": self._browser_back,
+            "browser_forward": self._browser_forward,
         }
         handler = handlers.get(action)
         if handler is None:
@@ -52,6 +105,118 @@ class ActionExecutor:
         except Exception as error:
             summary.failed_actions.append(f"Execution stopped: {error}")
         return summary
+
+    def _change_theme(self, plan: dict, summary: ExecutionSummary) -> None:
+        theme = plan.get("theme")
+        if theme not in THEME_NAMES:
+            summary.failed_actions.append("Theme must be either 'light' or 'dark'.")
+            return
+        interactions = self._require_interactions()
+        button_title = "Dark Mode" if theme == "dark" else "Light Mode"
+        expected_title = "Light Mode" if theme == "dark" else "Dark Mode"
+        observation = interactions.observe_page()
+        button_titles = [
+            button.get("title")
+            for button in observation.get("buttons", [])
+            if button.get("title") in {"Dark Mode", "Light Mode"}
+        ]
+        if button_titles.count(expected_title) == 1 and button_title not in button_titles:
+            summary.successful_actions.append(
+                f"Theme already set to {theme}; verified from the visible theme control."
+            )
+            return
+        if button_titles.count(button_title) != 1 or expected_title in button_titles:
+            summary.failed_actions.append(
+                "Could not determine the current theme from a unique observed theme control."
+            )
+            return
+        self._record_interaction(
+            summary,
+            interactions.click_button_by_title(
+                button_title, ExpectedChange("button_title", expected_title)
+            ),
+        )
+
+    def _filter_tasks(self, plan: dict, summary: ExecutionSummary) -> None:
+        priority = plan.get("priority")
+        if priority not in PRIORITY_NAMES:
+            summary.failed_actions.append(f"Unsupported task priority: {priority}")
+            return
+        result = self._require_interactions().select_observed_option(
+            {"All Priorities", "Low", "Medium", "High"}, priority
+        )
+        self._record_interaction(summary, result)
+        if result.success:
+            visible_tasks = self._read_tasks()
+            if any(task["priority"] != priority for task in visible_tasks):
+                summary.failed_actions.append(
+                    f"Priority filter verification failed for {priority} tasks."
+                )
+            else:
+                summary.successful_actions.append(
+                    f"Filtered board to {priority} priority tasks ({len(visible_tasks)} visible)."
+                )
+
+    def _logout(self, plan: dict, summary: ExecutionSummary) -> None:
+        self._record_interaction(
+            summary,
+            self._require_interactions().click_button(
+                "Logout", ExpectedChange("text", "Email Address")
+            ),
+        )
+
+    def _click_button(self, plan: dict, summary: ExecutionSummary) -> None:
+        self._record_interaction(
+            summary,
+            self._require_interactions().click_button(plan["name"]),
+        )
+
+    def _click_link(self, plan: dict, summary: ExecutionSummary) -> None:
+        self._record_interaction(
+            summary,
+            self._require_interactions().click_link(plan["name"]),
+        )
+
+    def _fill_input(self, plan: dict, summary: ExecutionSummary) -> None:
+        interactions = self._require_interactions()
+        result = (
+            interactions.fill_input_by_label(plan["label"], plan["value"])
+            if "label" in plan
+            else interactions.fill_input_by_placeholder(plan["placeholder"], plan["value"])
+        )
+        self._record_interaction(summary, result)
+
+    def _select_option(self, plan: dict, summary: ExecutionSummary) -> None:
+        self._record_interaction(
+            summary,
+            self._require_interactions().select_option(
+                plan["label"], plan["option"], by=plan.get("by", "label")
+            ),
+        )
+
+    def _navigate(self, plan: dict, summary: ExecutionSummary) -> None:
+        self._record_interaction(
+            summary,
+            self._require_interactions().navigate_to_observed_url(plan["url"]),
+        )
+
+    def _browser_back(self, plan: dict, summary: ExecutionSummary) -> None:
+        self._record_interaction(summary, self._require_interactions().go_back())
+
+    def _browser_forward(self, plan: dict, summary: ExecutionSummary) -> None:
+        self._record_interaction(summary, self._require_interactions().go_forward())
+
+    def _require_interactions(self) -> BrowserInteractionLayer:
+        if self.interaction_layer is None:
+            raise RuntimeError("Browser interaction layer is not configured.")
+        return self.interaction_layer
+
+    @staticmethod
+    def _record_interaction(summary: ExecutionSummary, result) -> None:
+        if result.success:
+            summary.successful_actions.append(result.message)
+        else:
+            summary.failed_actions.append(result.message)
 
     def _create_tasks(self, plan: dict, summary: ExecutionSummary) -> None:
         count = plan.get("count", 1)
@@ -91,6 +256,7 @@ class ActionExecutor:
     def _create_one_task(
         self, title: str, description: str, priority: str, status: str
     ) -> None:
+        existing_title_count = self._task_heading_locator(title, "To Do").count()
         self.page.get_by_role("button", name="+ New Task", exact=True).click()
         self.page.get_by_role("heading", name="Create New Task", exact=True).wait_for()
         self.page.locator('input[name="title"]').fill(title)
@@ -98,7 +264,9 @@ class ActionExecutor:
         self.page.locator('select[name="priority"]').select_option(priority.lower())
         self.page.get_by_role("button", name="Create", exact=True).click()
 
-        card = self._find_task_card(title, "To Do")
+        # TaskBoard appends cards. Wait for the next matching heading so an
+        # older card with the same title cannot satisfy this creation check.
+        card = self._find_task_card(title, "To Do", index=existing_title_count)
         card.wait_for(state="visible", timeout=5000)
         shown_priority = card.locator("span").first.inner_text().strip()
         if shown_priority != priority:
@@ -109,7 +277,11 @@ class ActionExecutor:
             self._move_card(card, title, "To Do", status)
 
     def _search_tasks(self, plan: dict, summary: ExecutionSummary) -> None:
-        summary.matches = self._matching_tasks(plan.get("filters", {}))
+        filters = plan.get("filters", {})
+        if not self._valid_task_filters(filters, require_criteria=False):
+            summary.failed_actions.append("Search filters are invalid; no search was run.")
+            return
+        summary.matches = self._matching_tasks(filters)
         if not summary.matches:
             summary.successful_actions.append("Search completed: no matching tasks found.")
         else:
@@ -120,6 +292,14 @@ class ActionExecutor:
     def _update_task_status(self, plan: dict, summary: ExecutionSummary) -> None:
         filters = plan.get("filters", {})
         new_status = plan.get("new_status")
+        if new_status not in STATUS_NAMES:
+            summary.failed_actions.append("A valid destination status is required; no tasks were changed.")
+            return
+        if not self._valid_task_filters(filters, require_criteria=True):
+            summary.failed_actions.append("A specific valid task target is required; no tasks were changed.")
+            return
+        if not self._prepare_all_task_scope(filters, summary):
+            return
         summary.matches = self._matching_tasks(filters)
         if not summary.matches:
             summary.successful_actions.append("No matching tasks found; nothing was updated.")
@@ -151,6 +331,11 @@ class ActionExecutor:
 
     def _delete_tasks(self, plan: dict, summary: ExecutionSummary) -> None:
         filters = plan.get("filters", {})
+        if not self._valid_task_filters(filters, require_criteria=True):
+            summary.failed_actions.append("A specific valid task target is required; no tasks were deleted.")
+            return
+        if not self._prepare_all_task_scope(filters, summary):
+            return
         summary.matches = self._matching_tasks(filters)
         if not summary.matches:
             summary.successful_actions.append("No matching tasks found; nothing was deleted.")
@@ -205,6 +390,33 @@ class ActionExecutor:
             and (not status_filter or task["status"] == status_filter)
         ]
 
+    @staticmethod
+    def _valid_task_filters(filters: object, *, require_criteria: bool) -> bool:
+        if not isinstance(filters, dict) or (require_criteria and not filters):
+            return False
+        if "all" in filters:
+            return filters == {"all": True}
+        if filters.keys() - {"title", "priority", "status"}:
+            return False
+        if "title" in filters and (
+            not isinstance(filters["title"], str) or not filters["title"].strip()
+        ):
+            return False
+        if "priority" in filters and filters["priority"] not in PRIORITY_NAMES:
+            return False
+        if "status" in filters and filters["status"] not in STATUS_NAMES:
+            return False
+        return True
+
+    def _prepare_all_task_scope(self, filters: dict, summary: ExecutionSummary) -> bool:
+        if filters != {"all": True}:
+            return True
+        result = self._require_interactions().select_observed_option(
+            {"All Priorities", "Low", "Medium", "High"}, "All Priorities"
+        )
+        self._record_interaction(summary, result)
+        return result.success
+
     def _read_tasks(self) -> list[dict[str, str]]:
         tasks = []
         for status in STATUS_NAMES:
@@ -224,11 +436,14 @@ class ActionExecutor:
                 )
         return tasks
 
-    def _find_task_card(self, title: str, status: str):
+    def _find_task_card(self, title: str, status: str, index: int = 0):
+        task_heading = self._task_heading_locator(title, status).nth(index)
+        return task_heading.locator("xpath=../..")
+
+    def _task_heading_locator(self, title: str, status: str):
         column_heading = self.page.get_by_role("heading", name=status, exact=True)
         column = column_heading.locator("xpath=../..")
-        task_heading = column.get_by_role("heading", name=title, exact=True).first
-        return task_heading.locator("xpath=../..")
+        return column.get_by_role("heading", name=title, exact=True)
 
     def _first_matching_task(self, filters: dict) -> dict[str, str] | None:
         matches = self._matching_tasks(filters)

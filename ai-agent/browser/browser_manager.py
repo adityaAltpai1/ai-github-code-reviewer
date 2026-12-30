@@ -114,17 +114,85 @@ class BrowserManager:
             detail = f" TaskBoard says: {visible_error}" if visible_error else ""
             raise BrowserManagerError(f"TaskBoard login failed.{detail} ({error})") from error
 
-    def observe_page(self) -> dict[str, str]:
-        """Return the current URL, page title, and visible body text."""
+    def observe_page(self) -> dict[str, object]:
+        """Return page metadata and a structured inventory of visible controls."""
         page = self._require_page()
         try:
+            controls = page.locator(
+                "button, a[href], input, select, textarea, "
+                "[role=button], [role=link], [role=menuitem], [role=checkbox], "
+                "[role=radio], [role=switch], [contenteditable=true], "
+                "[tabindex]:not([tabindex='-1'])"
+            ).evaluate_all(
+                """elements => elements.filter(element => {
+                    const style = window.getComputedStyle(element);
+                    const box = element.getBoundingClientRect();
+                    return style.visibility !== 'hidden' && style.display !== 'none' &&
+                        box.width > 0 && box.height > 0;
+                }).map(element => {
+                    const tag = element.tagName.toLowerCase();
+                    const role = element.getAttribute('role') || '';
+                    const labelledBy = (element.getAttribute('aria-labelledby') || '')
+                        .split(/\\s+/)
+                        .map(id => document.getElementById(id)?.innerText || '')
+                        .filter(Boolean)
+                        .join(' ');
+                    const labels = element.labels
+                        ? Array.from(element.labels).map(label => label.innerText.trim()).join(' ')
+                        : '';
+                    const accessibleName = element.getAttribute('aria-label') || labelledBy ||
+                        labels || (element.innerText || '').trim() ||
+                        element.getAttribute('title') || element.getAttribute('placeholder') || '';
+                    let kind = 'other_controls';
+                    if (tag === 'button' || role === 'button') kind = 'buttons';
+                    else if (tag === 'a' || role === 'link') kind = 'links';
+                    else if (tag === 'select') kind = 'selects';
+                    else if (tag === 'input' || tag === 'textarea') kind = 'inputs';
+                    const item = {
+                        kind,
+                        accessible_name: accessibleName,
+                        tag,
+                        role,
+                        type: element.getAttribute('type') || '',
+                        field_name: element.getAttribute('name') || '',
+                        placeholder: element.getAttribute('placeholder') || '',
+                        title: element.getAttribute('title') || '',
+                        enabled: !element.disabled &&
+                            element.getAttribute('aria-disabled') !== 'true',
+                    };
+                    if (tag === 'a') item.destination = element.href;
+                    if (tag === 'select') {
+                        item.options = Array.from(element.options).map(option => ({
+                            label: option.innerText.trim(),
+                            value: option.value,
+                            selected: option.selected,
+                            disabled: option.disabled,
+                        }));
+                    }
+                    return item;
+                })"""
+            )
+            visible_text = page.locator("body").inner_text()
             return {
                 "url": page.url,
                 "title": page.title(),
-                "visible_text": page.locator("body").inner_text(),
+                "visible_text": visible_text[:6000],
+                "buttons": [item for item in controls if item["kind"] == "buttons"],
+                "links": [item for item in controls if item["kind"] == "links"],
+                "inputs": [item for item in controls if item["kind"] == "inputs"],
+                "selects": [item for item in controls if item["kind"] == "selects"],
+                "other_controls": [
+                    item for item in controls if item["kind"] == "other_controls"
+                ],
             }
         except PlaywrightError as error:
             raise BrowserManagerError(f"Could not observe the current page: {error}") from error
+
+    def interaction_layer(self):
+        """Build the reusable interaction layer for this CDP-connected page."""
+        from agent.browser_interactions import BrowserInteractionLayer
+
+        return BrowserInteractionLayer(self._require_page(), self.observe_page)
 
     def close(self) -> None:
         """Disconnect Playwright without closing Chrome, its context, or tabs."""

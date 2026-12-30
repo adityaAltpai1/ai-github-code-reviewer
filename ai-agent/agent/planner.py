@@ -2,18 +2,16 @@
 
 import json
 import re
+from dataclasses import dataclass
 
+from agent.action_registry import ActionRegistry, ActionRegistryError
 from agent.ai_client import AIClient
 
 
-SUPPORTED_ACTIONS = {
-    "update_task_status",
-    "create_task",
-    "delete_task",
-    "search_tasks",
-}
+SUPPORTED_ACTIONS = set(ActionRegistry().definitions)
 VALID_STATUSES = {"To Do", "In Progress", "Done"}
 VALID_PRIORITIES = {"Low", "Medium", "High"}
+VALID_THEMES = {"light", "dark"}
 VALID_FILTERS = {"title", "priority", "status"}
 TASK_COUNTS = {
     "zero": 0,
@@ -44,42 +42,217 @@ class PlanValidationError(ValueError):
     """Raised when the model response is not a valid action plan."""
 
 
+class ClarificationNeeded(PlanValidationError):
+    """A valid request is missing information needed to choose a safe action."""
+
+
+@dataclass(frozen=True)
+class IntentClassification:
+    category: str
+    action: str | None = None
+    target: str | None = None
+    clarification: str | None = None
+
+
+class IntentClassifier:
+    """Classify task, UI-control, navigation, clarification, and unsupported intents."""
+
+    @staticmethod
+    def classify(instruction: str) -> IntentClassification:
+        text = instruction.casefold()
+        has_task = re.search(r"\btasks?\b", text) is not None
+
+        if has_task:
+            action_patterns = (
+                ("delete_task", r"\b(delete|remove|erase|trash)\b"),
+                ("filter_tasks", r"\bfilter\b"),
+                ("search_tasks", r"\b(search|find|list|show|display)\b"),
+                ("update_task_status", r"\b(update|change|move|mark|set|complete|finish)\b"),
+                ("create_task", r"\b(create|add|make|new|draft|write)\b"),
+            )
+            matches = [
+                (match.start(), intent)
+                for intent, pattern in action_patterns
+                if (match := re.search(pattern, text)) is not None
+            ]
+            if matches:
+                _, first_intent = min(matches)
+                if first_intent == "delete_task" and "user clarification:" not in text and not re.search(
+                    r"\b(named|called|titled|with|priority|status|matching|selected|all)\b|['\"]",
+                    text,
+                ):
+                    return IntentClassification(
+                        "clarification_needed",
+                        action=first_intent,
+                        clarification="Which task or tasks should I delete? Give me a title, priority, status, or explicitly say all tasks.",
+                    )
+                if first_intent == "filter_tasks" and "user clarification:" not in text and not re.search(
+                    r"\b(low|medium|high)\b", text
+                ):
+                    return IntentClassification(
+                        "clarification_needed",
+                        action=first_intent,
+                        clarification="Which priority should I filter by: Low, Medium, or High?",
+                    )
+                if first_intent == "update_task_status" and "user clarification:" not in text and not re.search(
+                    r"\b(to do|in progress|done|complete|completed)\b", text
+                ):
+                    return IntentClassification(
+                        "clarification_needed",
+                        action=first_intent,
+                        clarification="What status should I move the matching tasks to: To Do, In Progress, or Done?",
+                    )
+                if first_intent == "update_task_status" and "user clarification:" not in text and not re.search(
+                    r"\b(all|every|completed|done|to do|in progress)\s+tasks?\b|"
+                    r"tasks?\s+(?:named|called|titled)\b|\bpriority\b|"
+                    r"\bfrom\s+(?:to do|in progress|done)\b|['\"]",
+                    text,
+                ):
+                    return IntentClassification(
+                        "clarification_needed",
+                        action=first_intent,
+                        clarification="Which tasks should I update? Give me a title, priority, or current status.",
+                    )
+                if first_intent == "search_tasks" and "user clarification:" not in text and not re.search(
+                    r"\b(all|everything|every task)\b|['\"]", text
+                ):
+                    return IntentClassification(
+                        "clarification_needed",
+                        action=first_intent,
+                        clarification="What should I search for? You can give me part of a task title or ask for all tasks.",
+                    )
+                if len(matches) > 1 and re.search(r"\b(and|then|after that)\b", text):
+                    return IntentClassification("task_management", action="multi_step")
+                _, intent = min(matches)
+                return IntentClassification("task_management", action=intent)
+            return IntentClassification("unsupported")
+
+        if re.search(r"\b(theme|mode)\b", text):
+            has_logout = re.search(r"\b(log\s*out|logout|sign\s*out)\b", text) is not None
+            has_login = re.search(r"\b(log\s*in|login|sign\s*in)\b", text) is not None
+            dark = re.search(r"\bdark\b", text) is not None
+            light = re.search(r"\blight\b", text) is not None
+            if has_logout or has_login:
+                return IntentClassification("ui_control", action="multi_step")
+            if dark != light:
+                return IntentClassification(
+                    "ui_control", action="change_theme", target="dark" if dark else "light"
+                )
+            return IntentClassification(
+                "clarification_needed",
+                action="change_theme",
+                clarification="Do you want light or dark mode? Please specify one before I change the theme.",
+            )
+
+        if re.search(r"\b(log\s*out|logout|sign\s*out)\b", text):
+            return IntentClassification("ui_control", action="logout")
+        if re.search(r"\b(log\s*in|login|sign\s*in)\b", text):
+            return IntentClassification("ui_control", action="login")
+
+        if re.search(r"\b(create|add|make|delete|remove|search|find|filter|update|move)\b", text):
+            return IntentClassification(
+                "clarification_needed",
+                clarification="What would you like me to do in TaskBoard? Please include the task or website action.",
+            )
+        if re.fullmatch(r"\s*(open|navigate|go)\s*", text):
+            return IntentClassification(
+                "clarification_needed",
+                action="navigate",
+                clarification="Which available section should I open?",
+            )
+
+        if re.search(r"\b(go\s+back|back\s+to\s+the\s+previous\s+page|previous page)\b", text):
+            return IntentClassification("navigation", action="browser_back")
+        if re.search(r"\b(navigate|go|open)\s+between\b", text):
+            return IntentClassification(
+                "clarification_needed",
+                action="navigate",
+                clarification="Which available section should I open?",
+            )
+        if re.search(r"\b(open|navigate to|go to)\s+(the\s+)?dashboard\b", text):
+            return IntentClassification("navigation", action="navigate", target="dashboard")
+        destination = re.search(r"\b(?:navigate to|go to)\s+(?:the\s+)?([\w -]+)", text)
+        if destination:
+            return IntentClassification(
+                "navigation", action="navigate", target=destination.group(1).strip()
+            )
+
+        return IntentClassification("unsupported")
+
+
 class ActionPlanner:
-    """Ask the AI client for a JSON plan and validate it before returning."""
+    """Classify requests, then ask the AI client for a validated task plan."""
 
     def __init__(self, ai_client: AIClient):
         self.ai_client = ai_client
+        self.registry = ActionRegistry()
 
-    def create_plan(self, instruction: str) -> dict:
+    def create_plan(self, instruction: str, observation: dict | None = None) -> dict:
         """Convert a user's instruction into a validated action dictionary."""
         if not instruction.strip():
             raise PlanValidationError("Enter an instruction before creating a plan.")
 
-        requested_count = self._extract_task_count(instruction)
+        classification = IntentClassifier.classify(instruction)
+        if classification.category == "unsupported":
+            raise PlanValidationError(
+                "I couldn't identify a supported TaskBoard action. Try creating, "
+                "searching, updating, or deleting tasks, or changing the theme."
+            )
+        if classification.category == "clarification_needed":
+            raise ClarificationNeeded(classification.clarification or "Please clarify the request.")
+        if classification.action == "change_theme":
+            return {"action": "change_theme", "theme": classification.target}
+        if classification.action == "logout":
+            return {"action": "logout"}
+        if classification.action == "browser_back":
+            return {"action": "browser_back"}
+        if classification.category not in {"task_management", "ui_control", "navigation"}:
+            raise PlanValidationError(
+                "The request could not be assigned to an executable action category."
+            )
+
+        intent = classification.action
+
+        requested_count = (
+            self._extract_task_count(instruction)
+            if classification.category == "task_management" and intent == "create_task"
+            else None
+        )
         if requested_count is not None:
             self._validate_count(requested_count)
-        prompt = f"""Convert the user's browser automation instruction into one action plan.
-Return only valid JSON. Do not include Markdown fences or any explanation.
+        definitions = self.registry.describe(category=classification.category)
+        prompt = f"""Convert the user's browser automation instruction into a validated action plan.
+The intent category was independently classified as: {classification.category}.
+Available registered actions for this category:
+{definitions}
 
-Use exactly one of these action names and fields:
-- update_task_status: action, filters, new_status
-- create_task: action, title, count, and optionally description, priority, status
-- delete_task: action, filters
-- search_tasks: action, filters (use an empty object when there are no filters)
+Return either one action object or an object with a 'steps' array. Use a steps array
+when the instruction requires more than one operation. Keep steps in execution order.
+Every step must use one registered action from the category above. Do not invent
+actions, selectors, labels, button names, or destinations. Use only elements present
+in the observation. When a target is absent or ambiguous, return a clarification request
+instead of guessing.
+For clarification, return exactly this JSON shape: {{"clarification": "your question"}}.
+Current browser observation (visible page metadata and controls):
+{json.dumps(observation or {}, ensure_ascii=False)}
+Return only valid JSON. Do not include Markdown fences or any explanation.
 
 For create_task, preserve an explicitly provided task title. If no title is given,
 use the base title "Task". The count must preserve the number of tasks requested.
 Use count 1 if the user asks for a task without specifying a quantity.
-The filters object may contain title, priority, and/or status.
+The filters object may contain title, priority, and/or status. For an explicit request
+to operate on every task, use filters {{"all": true}}. Do not use it unless the user
+explicitly requested all tasks.
 Statuses must be exactly: To Do, In Progress, Done.
 Priorities must be exactly: Low, Medium, High.
 For update_task_status, filters must identify at least one task criterion.
 
 Example JSON:
 {{
-  "action": "update_task_status",
-  "filters": {{"priority": "High", "status": "To Do"}},
-  "new_status": "In Progress"
+  "steps": [
+    {{"action": "filter_tasks", "priority": "High"}},
+    {{"action": "update_task_status", "filters": {{"priority": "High"}}, "new_status": "In Progress"}}
+  ]
 }}
 
 User instruction:
@@ -87,8 +260,27 @@ User instruction:
 """
         response_text = self.ai_client.send_instruction(prompt)
         plan = self._parse_and_validate(response_text)
-        if plan["action"] == "create_task":
-            plan["count"] = requested_count if requested_count is not None else 1
+        steps = plan["steps"] if "steps" in plan else [plan]
+        for step in steps:
+            if self.registry.category_for(step["action"]) != classification.category:
+                raise PlanValidationError(
+                    f"Action {step['action']!r} is outside the classified "
+                    f"{classification.category} category. No action was executed."
+                )
+        if intent != "multi_step" and classification.category == "task_management":
+            if len(steps) != 1 or steps[0]["action"] != intent:
+                raise PlanValidationError(
+                    f"The request was classified as {intent}, but the model returned "
+                    "a different action plan. No action was executed."
+                )
+        for step in steps:
+            if step["action"] == "create_task":
+                if requested_count is not None:
+                    step["count"] = requested_count
+                else:
+                    step.setdefault("count", 1)
+        if "steps" in plan and len(steps) == 1 and intent != "multi_step":
+            return steps[0]
         return plan
 
     @staticmethod
@@ -96,7 +288,7 @@ User instruction:
         """Find a numeric or written quantity immediately before 'task(s)'."""
         number_words = "|".join(TASK_COUNTS)
         match = re.search(
-            rf"\b(?P<count>\d+|{number_words})\s+(?:new\s+)?tasks?\b",
+            rf"\b(?P<count>\d+|{number_words})\s+(?:(?:high|medium|low)\s+priority\s+)?(?:new\s+)?tasks?\b",
             instruction,
             flags=re.IGNORECASE,
         )
@@ -110,58 +302,46 @@ User instruction:
 
     def _parse_and_validate(self, response_text: str) -> dict:
         try:
-            plan = json.loads(response_text)
+            raw_plan = json.loads(response_text)
         except json.JSONDecodeError as error:
             raise PlanValidationError(
                 f"The model response is not valid JSON (line {error.lineno}, "
                 f"column {error.colno}). Ask the model to return JSON only."
             ) from error
 
-        if not isinstance(plan, dict):
-            raise PlanValidationError("The action plan must be a JSON object.")
+        if isinstance(raw_plan, dict) and set(raw_plan) == {"clarification"}:
+            question = raw_plan.get("clarification")
+            if isinstance(question, str) and question.strip():
+                raise ClarificationNeeded(question.strip())
+            raise PlanValidationError("The model returned an empty clarification question.")
 
-        action = plan.get("action")
-        if not isinstance(action, str) or action not in SUPPORTED_ACTIONS:
-            supported = ", ".join(sorted(SUPPORTED_ACTIONS))
-            raise PlanValidationError(
-                f"Unsupported or missing action {action!r}. Supported actions: {supported}."
-            )
+        try:
+            steps = self.registry.validate_plan(raw_plan)
+        except ActionRegistryError as error:
+            if "missing required field" in str(error):
+                raise ClarificationNeeded(
+                    "I need a little more information to finish this request. "
+                    "Please specify the missing task details or website control."
+                ) from error
+            raise PlanValidationError(str(error)) from error
 
-        required_fields = {
-            "update_task_status": {"filters", "new_status"},
-            "create_task": set(),
-            "delete_task": {"filters"},
-            "search_tasks": {"filters"},
-        }[action]
-        missing_fields = required_fields - plan.keys()
-        if missing_fields:
-            raise PlanValidationError(
-                f"Action {action!r} is missing required field(s): "
-                + ", ".join(sorted(missing_fields))
-                + "."
-            )
+        for step in steps:
+            self._validate_action_fields(step)
+        if "steps" in raw_plan:
+            return {"steps": steps}
+        return steps[0]
 
-        allowed_fields = {
-            "update_task_status": {"action", "filters", "new_status"},
-            "create_task": {
-                "action", "title", "count", "description", "priority", "status"
-            },
-            "delete_task": {"action", "filters"},
-            "search_tasks": {"action", "filters"},
-        }[action]
-        unexpected_fields = plan.keys() - allowed_fields
-        if unexpected_fields:
-            raise PlanValidationError(
-                f"Action {action!r} has unsupported field(s): "
-                + ", ".join(sorted(unexpected_fields))
-                + "."
-            )
-
+    def _validate_action_fields(self, plan: dict) -> None:
+        action = plan["action"]
         if action in {"update_task_status", "delete_task", "search_tasks"}:
             self._validate_filters(plan["filters"], require_criteria=action != "search_tasks")
-
-        if action == "update_task_status":
+        if action == "filter_tasks":
+            self._validate_priority(plan["priority"], "priority")
+        elif action == "update_task_status":
             self._validate_status(plan["new_status"], "new_status")
+        elif action == "change_theme":
+            if plan["theme"] not in VALID_THEMES:
+                raise PlanValidationError("Field 'theme' must be either 'light' or 'dark'.")
         elif action == "create_task":
             title = plan.get("title")
             if title is None or (isinstance(title, str) and not title.strip()):
@@ -177,8 +357,6 @@ User instruction:
             if "status" in plan:
                 self._validate_status(plan["status"], "status")
 
-        return plan
-
     @staticmethod
     def _validate_count(value: object) -> None:
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -188,9 +366,15 @@ User instruction:
         if not isinstance(filters, dict):
             raise PlanValidationError("Field 'filters' must be a JSON object.")
         if require_criteria and not filters:
-            raise PlanValidationError("Field 'filters' must identify at least one task.")
+            raise ClarificationNeeded(
+                "Which task or tasks should I use? Give me a title, priority, or status."
+            )
 
         unexpected_filters = filters.keys() - VALID_FILTERS
+        if "all" in filters:
+            if filters != {"all": True}:
+                raise PlanValidationError("The all-task filter must be exactly {'all': true}.")
+            return
         if unexpected_filters:
             raise PlanValidationError(
                 "Unsupported task filter(s): " + ", ".join(sorted(unexpected_filters)) + "."
