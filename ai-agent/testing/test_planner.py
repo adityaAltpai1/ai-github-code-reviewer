@@ -31,6 +31,9 @@ class ActionPlannerQuantityTests(unittest.TestCase):
             ("Change theme to dark", "ui_control", "change_theme"),
             ("Logout", "ui_control", "logout"),
             ("Login again", "ui_control", "login"),
+            ("loged in my website", "ui_control", "login"),
+            ("login to my website", "ui_control", "login"),
+            ("please login", "ui_control", "login"),
             ("Open dashboard", "navigation", "navigate"),
             ("Go back", "navigation", "browser_back"),
             ("Change the theme", "clarification_needed", "change_theme"),
@@ -135,6 +138,38 @@ class ActionPlannerQuantityTests(unittest.TestCase):
 
         self.assertEqual(plan["count"], 10)
 
+    def test_numbered_priority_variations_create_an_ordered_priority_list(self):
+        for instruction in (
+            "add 3 task 1 is low priority and 2 is high priority",
+            "create three tasks: first task low priority, second task high-priority",
+            "make 3 tasks, task 1 should be set to low and task 2 should be high",
+        ):
+            with self.subTest(instruction=instruction):
+                planner = self.planner_for({"action": "create_task", "title": "Task"})
+                plan = planner.create_plan(instruction)
+                self.assertEqual(plan["count"], 3)
+                self.assertEqual(plan["priorities"], ["Low", "High", "High"])
+                self.assertNotIn("priority", plan)
+
+    def test_exact_live_mixed_priority_command_uses_deterministic_real_planner_path(self):
+        client = FakeAIClient(
+            json.dumps({"action": "update_task_status", "filters": {}, "new_status": "Done"})
+        )
+        planner = ActionPlanner(client)
+
+        plan = planner.create_plan("add 3 task 1 low 2 high priority")
+
+        self.assertEqual(
+            plan,
+            {
+                "action": "create_task",
+                "title": "Task",
+                "count": 3,
+                "priorities": ["Low", "High", "High"],
+            },
+        )
+        self.assertEqual(client.instructions, [])
+
     def test_priority_adjective_does_not_hide_requested_quantity(self):
         planner = self.planner_for(
             {"action": "create_task", "title": "Task", "priority": "High"}
@@ -235,6 +270,14 @@ class ActionPlannerQuantityTests(unittest.TestCase):
         planner = ActionPlanner(client)
 
         self.assertEqual(planner.create_plan("Logout"), {"action": "logout"})
+        self.assertEqual(client.instructions, [])
+
+    def test_login_is_planned_without_model_or_hardcoded_credentials(self):
+        client = FakeAIClient("not used")
+        planner = ActionPlanner(client)
+        for instruction in ("loged in my website", "login to my website", "please login"):
+            with self.subTest(instruction=instruction):
+                self.assertEqual(planner.create_plan(instruction), {"action": "login"})
         self.assertEqual(client.instructions, [])
 
     def test_navigation_category_rejects_task_action_from_model(self):

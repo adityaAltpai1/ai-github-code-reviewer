@@ -38,11 +38,15 @@ class ActionExecutor:
         confirm: Callable[[str], str] = input,
         interaction_layer: BrowserInteractionLayer | None = None,
         registry: ActionRegistry | None = None,
+        login_email: str = "",
+        login_password: str = "",
     ):
         self.page = page
         self.confirm = confirm
         self.interaction_layer = interaction_layer
         self.registry = registry or ActionRegistry()
+        self.login_email = login_email
+        self.login_password = login_password
 
     def execute(self, plan: dict) -> ExecutionSummary:
         """Validate and run a single action or ordered action sequence."""
@@ -87,6 +91,7 @@ class ActionExecutor:
             "change_theme": self._change_theme,
             "filter_tasks": self._filter_tasks,
             "logout": self._logout,
+            "login": self._login,
             "click_button": self._click_button,
             "click_link": self._click_link,
             "fill_input": self._fill_input,
@@ -165,6 +170,63 @@ class ActionExecutor:
             ),
         )
 
+    def _login(self, plan: dict, summary: ExecutionSummary) -> None:
+        interactions = self._require_interactions()
+        observation = interactions.observe_page()
+        url = str(observation.get("url", ""))
+        if re.search(r"/board/?(?:[?#].*)?$", url):
+            summary.successful_actions.append("Already on the TaskBoard dashboard; login verified.")
+            return
+        if not self.login_email or not self.login_password:
+            summary.failed_actions.append(
+                "Login credentials are not configured. Provide TASKBOARD_EMAIL and TASKBOARD_PASSWORD in ai-agent/.env."
+            )
+            return
+
+        inputs = observation.get("inputs", [])
+        email_fields = [
+            item for item in inputs
+            if item.get("type", "").casefold() == "email"
+            or item.get("field_name", "").casefold() == "email"
+        ]
+        password_fields = [
+            item for item in inputs
+            if item.get("type", "").casefold() == "password"
+            or item.get("field_name", "").casefold() == "password"
+        ]
+        if len(email_fields) != 1 or len(password_fields) != 1:
+            summary.failed_actions.append(
+                "Could not uniquely identify the email and password fields on the current page."
+            )
+            return
+
+        for field, value in ((email_fields[0], self.login_email), (password_fields[0], self.login_password)):
+            label = field.get("accessible_name")
+            placeholder = field.get("placeholder")
+            if label:
+                result = interactions.fill_input_by_label(label, value)
+            elif placeholder:
+                result = interactions.fill_input_by_placeholder(placeholder, value)
+            else:
+                summary.failed_actions.append("A login field has no observed label or placeholder.")
+                return
+            self._record_interaction(summary, result)
+            if not result.success:
+                return
+
+        login_buttons = [
+            item for item in observation.get("buttons", [])
+            if item.get("accessible_name", "").strip().casefold() in {"login", "log in", "sign in"}
+        ]
+        if len(login_buttons) != 1:
+            summary.failed_actions.append("Could not uniquely identify the observed login button.")
+            return
+        dashboard_url = url.split("/login", 1)[0].rstrip("/") + "/board"
+        self._record_interaction(
+            summary,
+            interactions.click_button(login_buttons[0]["accessible_name"], ExpectedChange("url", dashboard_url)),
+        )
+
     def _click_button(self, plan: dict, summary: ExecutionSummary) -> None:
         self._record_interaction(
             summary,
@@ -239,17 +301,27 @@ class ActionExecutor:
 
         description = plan.get("description", "")
         for number in range(1, count + 1):
+            task_priority = (
+                plan["priorities"][number - 1]
+                if "priorities" in plan
+                else priority
+            )
+            if task_priority not in PRIORITY_NAMES:
+                summary.failed_actions.append(
+                    f"Unsupported task priority for task {number}: {task_priority}"
+                )
+                return
             title = (
                 f"{base_title.strip()} {number}"
                 if base_title.strip().casefold() == "task" and count > 1
                 else base_title.strip()
             )
             try:
-                previous_count = self._count_title_priority(title, priority)
-                self._create_one_task(title, description, priority, status)
-                if self._count_title_priority(title, priority) <= previous_count:
+                previous_count = self._count_title_priority(title, task_priority)
+                self._create_one_task(title, description, task_priority, status)
+                if self._count_title_priority(title, task_priority) <= previous_count:
                     raise RuntimeError("task did not appear on the board")
-                summary.successful_actions.append(f"Created '{title}' ({priority}, {status}).")
+                summary.successful_actions.append(f"Created '{title}' ({task_priority}, {status}).")
             except Exception as error:
                 summary.failed_actions.append(f"Could not create '{title}': {error}")
 
