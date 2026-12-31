@@ -1,0 +1,30 @@
+{
+  "active_developer": "SET_TO_YOUR_GITHUB_USERNAME",
+  "developers": {
+    "adityaAltpai1": {
+      "display_name": "Aditya",
+      "module": "Login",
+      "branch": "feature/login",
+      "allowed_files": [
+        "taskboard-frontend/src/pages/LoginPage.jsx",
+        "taskboard-frontend/src/context/AuthContext.jsx",
+        "taskboard-frontend/src/components/PrivateRoute.jsx"
+      ]
+    },
+    "singhaditya4743": {
+      "display_name": "Aditya Singh",
+      "module": "Dashboard",
+      "branch": "feature/dashboard",
+      "allowed_files": [
+        "taskboard-frontend/src/pages/BoardPage.jsx",
+        "taskboard-frontend/src/components/Header.jsx",
+        "taskboard-frontend/src/components/Column.jsx",
+        "taskboard-frontend/src/components/TaskCard.jsx",
+        "taskboard-frontend/src/components/PriorityBadge.jsx",
+        "taskboard-frontend/src/components/Modal.jsx",
+        "taskboard-frontend/src/context/BoardContext.jsx",
+        "taskboard-frontend/src/reducers/boardReducer.js"
+      ]
+    }
+  }
+}

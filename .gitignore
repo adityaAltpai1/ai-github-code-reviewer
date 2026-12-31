@@ -1,5 +1,6 @@
 # Local environment configuration
 **/.env
+ai-agent/git_guardian/assignments.json
 
 # Python virtual environments and cache files
 **/venv/

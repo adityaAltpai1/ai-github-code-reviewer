@@ -1,0 +1,28 @@
+#!/bin/sh
+
+# Git runs this after the index changes (including after git add).
+if [ "${GIT_GUARDIAN_UNSTAGING:-}" = "1" ]; then
+    exit 0
+fi
+
+repo_root="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
+guardian_script="$repo_root/ai-agent/git_guardian/stage_guard.py"
+python_exe="$repo_root/ai-agent/venv/Scripts/python.exe"
+
+if [ -n "${GIT_GUARDIAN_PYTHON:-}" ]; then
+    if command -v cygpath >/dev/null 2>&1; then
+        python_exe="$(cygpath -u "$GIT_GUARDIAN_PYTHON")"
+    else
+        python_exe="$GIT_GUARDIAN_PYTHON"
+    fi
+    "$python_exe" "$guardian_script"
+elif [ -x "$python_exe" ]; then
+    "$python_exe" "$guardian_script"
+elif command -v py >/dev/null 2>&1; then
+    py -3 "$guardian_script"
+elif command -v python >/dev/null 2>&1; then
+    python "$guardian_script"
+else
+    echo "Git Guardian stage check failed closed: install Python or create ai-agent/venv." >&2
+    exit 1
+fi
