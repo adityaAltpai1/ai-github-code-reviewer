@@ -166,9 +166,13 @@ class FakeThemeInteractions:
 
 
 class FakeInteractions:
-    def __init__(self, results=None):
+    def __init__(self, results=None, observation=None):
         self.results = results or {}
         self.calls = []
+        self.observation = observation or {}
+
+    def observe_page(self):
+        return self.observation
 
     def click_button(self, name, expected=None):
         self.calls.append(("click_button", name, expected))
@@ -246,6 +250,39 @@ class ActionExecutorCreatePriorityTests(unittest.TestCase):
                 self.assertEqual([task["priority"] for task in created_tasks], [priority] * 3)
                 self.assertEqual(len(result.successful_actions), 3)
 
+    def test_mixed_task_priorities_are_created_in_requested_order(self):
+        page = FakePage([])
+        executor = ActionExecutor(page)
+        executor._count_title_priority = lambda title, selected_priority: sum(
+            task["title"] == title and task["priority"] == selected_priority
+            for task in page.tasks
+        )
+
+        result = executor.execute({
+            "action": "create_task",
+            "title": "Task",
+            "count": 3,
+            "priorities": ["Low", "High", "High"],
+        })
+
+        self.assertTrue(result.succeeded, result.failed_actions)
+        self.assertEqual([task["title"] for task in page.tasks], ["Task 1", "Task 2", "Task 3"])
+        self.assertEqual([task["priority"] for task in page.tasks], ["Low", "High", "High"])
+        self.assertEqual(page.selected_values, ["low", "high", "high"])
+
+    def test_invalid_later_priority_is_rejected_before_any_task_is_created(self):
+        page = FakePage([])
+        result = ActionExecutor(page).execute({
+            "action": "create_task",
+            "title": "Task",
+            "count": 2,
+            "priorities": ["Low", "Urgent"],
+        })
+
+        self.assertFalse(result.succeeded)
+        self.assertEqual(page.tasks, [])
+        self.assertEqual(page.selected_values, [])
+
 
 class ActionExecutorThemeTests(unittest.TestCase):
     def test_change_theme_uses_taskboard_button_and_waits_for_updated_title(self):
@@ -280,6 +317,44 @@ class ActionExecutorThemeTests(unittest.TestCase):
         self.assertEqual(interactions.calls, [])
         self.assertEqual(interactions.waited_for_titles, [])
 
+
+class ActionExecutorLoginTests(unittest.TestCase):
+    def login_observation(self):
+        return {
+            "url": "http://localhost:5173/login",
+            "inputs": [
+                {"type": "email", "field_name": "", "accessible_name": "Email Address"},
+                {"type": "password", "field_name": "", "accessible_name": "Password"},
+            ],
+            "buttons": [{"accessible_name": "Login"}],
+        }
+
+    def test_login_fills_observed_fields_and_verifies_dashboard_navigation(self):
+        interactions = FakeInteractions(observation=self.login_observation())
+        executor = ActionExecutor(
+            None,
+            interaction_layer=interactions,
+            login_email="configured@example.com",
+            login_password="configured-password",
+        )
+
+        result = executor.execute({"action": "login"})
+
+        self.assertTrue(result.succeeded, result.failed_actions)
+        self.assertEqual(interactions.calls[0], ("fill_label", "Email Address", "configured@example.com"))
+        self.assertEqual(interactions.calls[1], ("fill_label", "Password", "configured-password"))
+        self.assertEqual(
+            interactions.calls[2],
+            ("click_button", "Login", ExpectedChange("url", "http://localhost:5173/board")),
+        )
+
+    def test_login_requests_configuration_when_credentials_are_missing(self):
+        interactions = FakeInteractions(observation=self.login_observation())
+        result = ActionExecutor(None, interaction_layer=interactions).execute({"action": "login"})
+
+        self.assertFalse(result.succeeded)
+        self.assertIn("TASKBOARD_EMAIL and TASKBOARD_PASSWORD", result.failed_actions[0])
+        self.assertEqual(interactions.calls, [])
 
 class ActionExecutorMultiStepTests(unittest.TestCase):
     def test_steps_execute_sequentially_through_interaction_layer(self):

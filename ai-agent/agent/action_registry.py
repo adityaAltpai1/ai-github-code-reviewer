@@ -13,13 +13,14 @@ class ActionDefinition:
 
 
 ACTION_DEFINITIONS = (
-    ActionDefinition("create_task", "task_management", frozenset(), frozenset({"title", "count", "description", "priority", "status"})),
+    ActionDefinition("create_task", "task_management", frozenset(), frozenset({"title", "count", "description", "priority", "priorities", "status"})),
     ActionDefinition("search_tasks", "task_management", frozenset({"filters"})),
     ActionDefinition("filter_tasks", "task_management", frozenset({"priority"})),
     ActionDefinition("update_task_status", "task_management", frozenset({"filters", "new_status"})),
     ActionDefinition("delete_task", "task_management", frozenset({"filters"})),
     ActionDefinition("change_theme", "ui_control", frozenset({"theme"})),
     ActionDefinition("logout", "ui_control", frozenset()),
+    ActionDefinition("login", "ui_control", frozenset()),
     ActionDefinition("click_button", "ui_control", frozenset({"name"})),
     ActionDefinition("fill_input", "ui_control", frozenset({"value"}), frozenset({"label", "placeholder"})),
     ActionDefinition("select_option", "ui_control", frozenset({"label", "option"}), frozenset({"by"})),
@@ -87,6 +88,17 @@ class ActionRegistry:
             raise ActionRegistryError("Field 'count' must be a positive integer.")
         if "filters" in step and not isinstance(step["filters"], dict):
             raise ActionRegistryError("Field 'filters' must be an object.")
+
+        if "priorities" in step:
+            priorities = step["priorities"]
+            if not isinstance(priorities, list) or not priorities:
+                raise ActionRegistryError("Field 'priorities' must be a non-empty array.")
+            if any(not isinstance(priority, str) or not priority.strip() for priority in priorities):
+                raise ActionRegistryError("Every item in 'priorities' must be non-empty text.")
+            if any(priority not in {"Low", "Medium", "High"} for priority in priorities):
+                raise ActionRegistryError("Every item in 'priorities' must be Low, Medium, or High.")
+            if len(priorities) != step.get("count", 1):
+                raise ActionRegistryError("Field 'priorities' must contain one value per created task.")
 
         if action == "fill_input" and (bool(step.get("label")) == bool(step.get("placeholder"))):
             raise ActionRegistryError("fill_input requires exactly one of 'label' or 'placeholder'.")

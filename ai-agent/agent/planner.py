@@ -67,7 +67,7 @@ class IntentClassifier:
                 ("delete_task", r"\b(delete|remove|erase|trash)\b"),
                 ("filter_tasks", r"\bfilter\b"),
                 ("search_tasks", r"\b(search|find|list|show|display)\b"),
-                ("update_task_status", r"\b(update|change|move|mark|set|complete|finish)\b"),
+                ("update_task_status", r"\b(update|change|move|mark|complete|finish)\b"),
                 ("create_task", r"\b(create|add|make|new|draft|write)\b"),
             )
             matches = [
@@ -75,6 +75,10 @@ class IntentClassifier:
                 for intent, pattern in action_patterns
                 if (match := re.search(pattern, text)) is not None
             ]
+            if re.search(r"\bset\b", text) and re.search(
+                r"\b(status|to do|in progress|done|completed)\b", text
+            ):
+                matches.append((re.search(r"\bset\b", text).start(), "update_task_status"))
             if matches:
                 _, first_intent = min(matches)
                 if first_intent == "delete_task" and "user clarification:" not in text and not re.search(
@@ -128,8 +132,8 @@ class IntentClassifier:
             return IntentClassification("unsupported")
 
         if re.search(r"\b(theme|mode)\b", text):
-            has_logout = re.search(r"\b(log\s*out|logout|sign\s*out)\b", text) is not None
-            has_login = re.search(r"\b(log\s*in|login|sign\s*in)\b", text) is not None
+            has_logout = re.search(r"\b(log(?:ged|ed)?\s*out|logout|sign\s*out)\b", text) is not None
+            has_login = re.search(r"\b(log(?:ged|ed)?\s*in|login|sign\s*in)\b", text) is not None
             dark = re.search(r"\bdark\b", text) is not None
             light = re.search(r"\blight\b", text) is not None
             if has_logout or has_login:
@@ -144,9 +148,9 @@ class IntentClassifier:
                 clarification="Do you want light or dark mode? Please specify one before I change the theme.",
             )
 
-        if re.search(r"\b(log\s*out|logout|sign\s*out)\b", text):
+        if re.search(r"\b(log(?:ged|ed)?\s*out|logout|sign\s*out)\b", text):
             return IntentClassification("ui_control", action="logout")
-        if re.search(r"\b(log\s*in|login|sign\s*in)\b", text):
+        if re.search(r"\b(log(?:ged|ed)?\s*in|login|sign\s*in)\b", text):
             return IntentClassification("ui_control", action="login")
 
         if re.search(r"\b(create|add|make|delete|remove|search|find|filter|update|move)\b", text):
@@ -204,6 +208,8 @@ class ActionPlanner:
             return {"action": "change_theme", "theme": classification.target}
         if classification.action == "logout":
             return {"action": "logout"}
+        if classification.action == "login":
+            return {"action": "login"}
         if classification.action == "browser_back":
             return {"action": "browser_back"}
         if classification.category not in {"task_management", "ui_control", "navigation"}:
@@ -220,6 +226,27 @@ class ActionPlanner:
         )
         if requested_count is not None:
             self._validate_count(requested_count)
+        requested_priorities = (
+            self._extract_task_priorities(instruction, requested_count)
+            if classification.category == "task_management" and intent == "create_task"
+            else None
+        )
+        if (
+            requested_count is not None
+            and requested_priorities is not None
+            and not re.search(r"\b(?:named|called|titled)\b", instruction, re.IGNORECASE)
+        ):
+            # Quantity and numbered priorities fully determine this create plan.
+            # Do not let a model reinterpret a clear structured command as a
+            # different action (or apply one priority to every created task).
+            return self._parse_and_validate(
+                json.dumps({
+                    "action": "create_task",
+                    "title": "Task",
+                    "count": requested_count,
+                    "priorities": requested_priorities,
+                })
+            )
         definitions = self.registry.describe(category=classification.category)
         prompt = f"""Convert the user's browser automation instruction into a validated action plan.
 The intent category was independently classified as: {classification.category}.
@@ -279,6 +306,12 @@ User instruction:
                     step["count"] = requested_count
                 else:
                     step.setdefault("count", 1)
+                if requested_priorities is not None:
+                    step.pop("priority", None)
+                    step["priorities"] = requested_priorities
+        # Validate the final normalized plan, including count and priority data
+        # inferred from the user's request, before any browser action can run.
+        plan = self._parse_and_validate(json.dumps(plan))
         if "steps" in plan and len(steps) == 1 and intent != "multi_step":
             return steps[0]
         return plan
@@ -299,6 +332,42 @@ User instruction:
         if count_text.isdigit():
             return int(count_text)
         return TASK_COUNTS[count_text]
+
+    @staticmethod
+    def _extract_task_priorities(instruction: str, count: int | None) -> list[str] | None:
+        """Extract ordered per-task priorities from common numbered phrasing."""
+        if count is None:
+            return None
+        index_words = {
+            "first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3,
+            "fourth": 4, "4th": 4, "fifth": 5, "5th": 5, "sixth": 6, "6th": 6,
+            "seventh": 7, "7th": 7, "eighth": 8, "8th": 8, "ninth": 9, "9th": 9,
+            "tenth": 10, "10th": 10,
+        }
+        pattern = re.compile(
+            r"\b(?:task\s*)?(?P<index>\d+(?:st|nd|rd|th)?|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)"
+            r"\s*(?:task)?\s*(?:(?:is|are|has|have|should\s+be|needs?\s+to\s+be|:|=|with)\s*)?"
+            r"(?:set\s+to\s+)?(?P<priority>low|medium|high)(?:[\s-]+priority)?\b",
+            flags=re.IGNORECASE,
+        )
+        assignments: dict[int, str] = {}
+        for match in pattern.finditer(instruction):
+            index_text = match.group("index").casefold()
+            if index_text in index_words:
+                index = index_words[index_text]
+            else:
+                index = int(re.match(r"\d+", index_text).group())
+            if 1 <= index <= count:
+                assignments[index] = match.group("priority").capitalize()
+        if not assignments:
+            return None
+        first_index = min(assignments)
+        current = assignments[first_index]
+        priorities = []
+        for index in range(1, count + 1):
+            current = assignments.get(index, current)
+            priorities.append(current)
+        return priorities
 
     def _parse_and_validate(self, response_text: str) -> dict:
         try:
@@ -354,6 +423,14 @@ User instruction:
                 raise PlanValidationError("Field 'description' must be text.")
             if "priority" in plan:
                 self._validate_priority(plan["priority"], "priority")
+            if "priorities" in plan:
+                priorities = plan["priorities"]
+                if not isinstance(priorities, list) or len(priorities) != plan.get("count", 1):
+                    raise PlanValidationError(
+                        "Field 'priorities' must contain one priority per created task."
+                    )
+                for index, priority in enumerate(priorities, start=1):
+                    self._validate_priority(priority, f"priorities[{index - 1}]")
             if "status" in plan:
                 self._validate_status(plan["status"], "status")
 

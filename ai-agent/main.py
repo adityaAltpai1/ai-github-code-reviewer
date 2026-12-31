@@ -103,6 +103,8 @@ def main() -> int:
         executor = ActionExecutor(
             browser.page,
             interaction_layer=browser.interaction_layer(),
+            login_email=config.taskboard_email,
+            login_password=config.taskboard_password,
         )
         print(f"AI model: {config.openrouter_model}")
         run_interactive_session(planner, executor, observe_fn=browser.observe_page)
